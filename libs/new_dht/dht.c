@@ -6,16 +6,40 @@
  */
 
 #include "dht.h"
-#include "FreeRTOS.h"
 #include "string.h"
-#include "task.h"
-#include "esp/gpio.h"
-
-#include <espressif/esp_misc.h> // sdk_os_delay_us
 
 // DHT timer precision in microseconds
-#define DHT_TIMER_INTERVAL 2
-#define DHT_DATA_BITS 40
+#define DHT_TIMER_INTERVAL          (2)
+#define DHT_DATA_BITS               (40)
+
+#define DHT_TIMEOUT_MS              (2000)
+
+#ifdef ESP_PLATFORM
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "driver/gpio.h"
+#include "rom/ets_sys.h"
+
+#define sdk_os_delay_us(time)       ets_delay_us(time)
+#define gpio_read(level)            gpio_get_level(level)
+#define gpio_write(gpio, level)     gpio_set_level(gpio, level)
+#define PORT_ENTER_CRITICAL()       portMUX_TYPE *my_spinlock = malloc(sizeof(portMUX_TYPE)); portMUX_INITIALIZE(my_spinlock); taskENTER_CRITICAL(my_spinlock)
+#define PORT_EXIT_CRITICAL()        taskEXIT_CRITICAL(my_spinlock); free(my_spinlock)
+
+#else
+
+#include "FreeRTOS.h"
+#include "task.h"
+#include "semphr.h"
+#include "esp/gpio.h"
+#include <espressif/esp_misc.h>     // sdk_os_delay_us
+
+#define PORT_ENTER_CRITICAL()       taskENTER_CRITICAL()
+#define PORT_EXIT_CRITICAL()        taskEXIT_CRITICAL()
+
+#endif
 
 // #define DEBUG_DHT
 #ifdef DEBUG_DHT
@@ -59,6 +83,37 @@
  *
 */
 
+static SemaphoreHandle_t dht_lock = NULL;
+
+void dht_init_pin(uint8_t pin, int8_t pin_output) {
+    
+#ifdef ESP_PLATFORM
+    if (pin_output < 0) {
+        gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD);
+        gpio_set_pull_mode(pin, GPIO_FLOATING);
+        gpio_write(pin, 1);
+    } else {
+        gpio_set_direction(pin, GPIO_MODE_INPUT);
+        gpio_set_pull_mode(pin, GPIO_FLOATING);
+        gpio_set_direction(pin_output, GPIO_MODE_OUTPUT);
+        gpio_write(pin_output, 1);
+    }
+    
+#else
+    if (pin_output < 0) {
+        gpio_enable(pin, GPIO_OUT_OPEN_DRAIN);
+        gpio_set_pullup(pin, false, false);
+        gpio_write(pin, 1);
+        
+    } else {
+        gpio_enable(pin, GPIO_INPUT);
+        gpio_set_pullup(pin, false, false);
+        gpio_enable(pin_output, GPIO_OUTPUT);
+        gpio_write(pin_output, 1);
+    }
+#endif
+
+}
 
 /**
  * Wait specified time for pin to go to a specified state.
@@ -88,36 +143,62 @@ static bool dht_await_pin_state(uint8_t pin, uint32_t timeout,
  * The function call should be protected from task switching.
  * Return false if error occurred.
  */
-static inline bool dht_fetch_data(dht_sensor_type_t sensor_type, uint8_t pin, bool bits[DHT_DATA_BITS])
+static inline bool dht_fetch_data(dht_sensor_type_t sensor_type, uint8_t pin, int8_t pin_output, bool bits[DHT_DATA_BITS])
 {
     uint32_t low_duration;
     uint32_t high_duration;
 
     // Phase 'A' pulling signal low to initiate read sequence
-    gpio_write(pin, 0);
-    sdk_os_delay_us(sensor_type == DHT_TYPE_SI7021 ? 500 : 20000);
-    gpio_write(pin, 1);
-
-    // Step through Phase 'B', 200us
-    if (!dht_await_pin_state(pin, sensor_type == DHT_TYPE_SI7021 ? 200 : 40, false, NULL)) {
+    if (pin_output < 0) {
+        gpio_write(pin, 0);
+    } else {
+        gpio_write(pin_output, 0);
+    }
+    
+    uint32_t initial_delay = 1100;
+    switch (sensor_type) {
+        case DHT_TYPE_DHT11:
+            initial_delay = 20000;  // Data sheet says "at least 18ms"; 20ms (20000us) just to be safe
+            break;
+            
+        case DHT_TYPE_DHT22:
+            initial_delay = 11000;  // Data sheet says "at least 1-10ms"; 11ms (11000us) just to be safe
+            break;
+            
+        case DHT_TYPE_SI7021:
+            initial_delay = 500;
+            break;
+    }
+    
+    sdk_os_delay_us(initial_delay);
+    
+    // Phase 'B' pulling signal floating (high with external pullup resistor)
+    if (pin_output < 0) {
+        gpio_write(pin, 1);
+    } else {
+        gpio_write(pin_output, 1);
+    }
+    
+    // Step through Phase 'B', 40us, or 200us for DHT_TYPE_SI7021
+    if (!dht_await_pin_state(pin, sensor_type == DHT_TYPE_SI7021 ? 200 : 44, false, NULL)) {
         debug("Initialization error, problem in phase 'B'\n");
         return false;
     }
-
-    // Step through Phase 'C', 88us
+    
+    // Step through Phase 'C', 80us
     if (!dht_await_pin_state(pin, 88, true, NULL)) {
         debug("Initialization error, problem in phase 'C'\n");
         return false;
     }
 
-    // Step through Phase 'D', 88us
+    // Step through Phase 'D', 80us
     if (!dht_await_pin_state(pin, 88, false, NULL)) {
         debug("Initialization error, problem in phase 'D'\n");
         return false;
     }
 
     // Read in each of the 40 bits of data...
-    for (int i = 0; i < DHT_DATA_BITS; i++) {
+    for (unsigned int i = 0; i < DHT_DATA_BITS; i++) {
         if (!dht_await_pin_state(pin, 65, true, &low_duration)) {
             debug("LOW bit timeout\n");
             return false;
@@ -128,6 +209,7 @@ static inline bool dht_fetch_data(dht_sensor_type_t sensor_type, uint8_t pin, bo
         }
         bits[i] = high_duration > low_duration;
     }
+    
     return true;
 }
 
@@ -153,26 +235,30 @@ static inline int16_t dht_convert_data(dht_sensor_type_t sensor_type, uint8_t ms
     return data;
 }
 
-bool dht_read_data(dht_sensor_type_t sensor_type, uint8_t pin, int16_t *humidity, int16_t *temperature)
+bool dht_read_data(dht_sensor_type_t sensor_type, uint8_t pin, int8_t pin_output, int16_t *humidity, int16_t *temperature)
 {
     bool bits[DHT_DATA_BITS];
-    uint8_t data[DHT_DATA_BITS/8] = {0};
-    bool result;
-
-    gpio_enable(pin, GPIO_OUT_OPEN_DRAIN);
-
-    taskENTER_CRITICAL();
-    result = dht_fetch_data(sensor_type, pin, bits);
-    taskEXIT_CRITICAL();
-
+    uint8_t data[DHT_DATA_BITS / 8] = { 0 };
+    bool result = false;
+    
+    if (xSemaphoreTake(dht_lock, DHT_TIMEOUT_MS / portTICK_PERIOD_MS) == pdTRUE) {
+        PORT_ENTER_CRITICAL();
+        result = dht_fetch_data(sensor_type, pin, pin_output, bits);
+        PORT_EXIT_CRITICAL();
+        
+        vTaskDelay(20 / portTICK_PERIOD_MS);
+        
+        xSemaphoreGive(dht_lock);
+    }
+    
     if (!result) {
         return false;
     }
 
-    for (uint8_t i = 0; i < DHT_DATA_BITS; i++) {
+    for (unsigned int i = 0; i < DHT_DATA_BITS; i++) {
         // Read each bit into 'result' byte array...
-        data[i/8] <<= 1;
-        data[i/8] |= bits[i];
+        data[i / 8] <<= 1;
+        data[i / 8] |= bits[i];
     }
 
     if (data[4] != ((data[0] + data[1] + data[2] + data[3]) & 0xFF)) {
@@ -188,11 +274,15 @@ bool dht_read_data(dht_sensor_type_t sensor_type, uint8_t pin, int16_t *humidity
     return true;
 }
 
-bool dht_read_float_data(dht_sensor_type_t sensor_type, uint8_t pin, float *humidity, float *temperature)
+bool dht_read_float_data(dht_sensor_type_t sensor_type, uint8_t pin, int8_t pin_output, float *humidity, float *temperature)
 {
+    if (!dht_lock) {
+        dht_lock = xSemaphoreCreateMutex();
+    }
+    
     int16_t i_humidity, i_temp;
 
-    if (dht_read_data(sensor_type, pin, &i_humidity, &i_temp)) {
+    if (dht_read_data(sensor_type, pin, pin_output, &i_humidity, &i_temp)) {
         *humidity = (float)i_humidity / 10;
         *temperature = (float)i_temp / 10;
         return true;

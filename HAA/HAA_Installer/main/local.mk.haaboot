@@ -1,0 +1,2 @@
+PROGRAM = haaboot
+EXTRA_CFLAGS += -DHAABOOT

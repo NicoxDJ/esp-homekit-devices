@@ -1,7 +1,7 @@
 /*
- * ESP Timers Helper
+ * RavenSystem ESP Timers Helper
  *
- * Copyright 2020 José Antonio Jiménez Campos (@RavenSystem)
+ * Copyright 2020-2022 José Antonio Jiménez Campos (@RavenSystem)
  *
  */
 
@@ -12,31 +12,42 @@
 extern "C" {
 #endif
 
+
+#ifdef ESP_PLATFORM
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/timers.h"
+
+#else   // ESP-OPEN-RTOS
+
 #include <FreeRTOS.h>
 #include <timers.h>
+
+#endif
+
 
 #define TIMER_MANAGER_START                                     (0)
 #define TIMER_MANAGER_STOP                                      (1)
 #define TIMER_MANAGER_DELETE                                    (2)
 
-#define esp_timer_start(xTimer)                                 esp_timer_manager(TIMER_MANAGER_START, xTimer, 0)
-#define esp_timer_stop(xTimer)                                  esp_timer_manager(TIMER_MANAGER_STOP, xTimer, 0)
-#define esp_timer_delete(xTimer)                                esp_timer_manager(TIMER_MANAGER_DELETE, xTimer, 0)
-#define esp_timer_change_period(xTimer, new_period_ms)          esp_timer_change_period_manager(xTimer, new_period_ms, 0)
+BaseType_t rs_esp_timer_start(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_stop(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_delete(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_change_period(TimerHandle_t xTimer, const uint32_t new_period_ms);
 
-#define esp_timer_start_forced(xTimer)                          esp_timer_manager(TIMER_MANAGER_START, xTimer, portMAX_DELAY)
-#define esp_timer_stop_forced(xTimer)                           esp_timer_manager(TIMER_MANAGER_STOP, xTimer, portMAX_DELAY)
-#define esp_timer_delete_forced(xTimer)                         esp_timer_manager(TIMER_MANAGER_DELETE, xTimer, portMAX_DELAY)
-#define esp_timer_change_period_forced(xTimer, new_period_ms)   esp_timer_change_period_manager(xTimer, new_period_ms, portMAX_DELAY)
+BaseType_t rs_esp_timer_start_forced(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_stop_forced(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_delete_forced(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_change_period_forced(TimerHandle_t xTimer, const uint32_t new_period_ms);
 
-#define esp_timer_start_from_ISR(xTimer)                        esp_timer_manager_from_ISR(TIMER_MANAGER_START, xTimer)
-#define esp_timer_stop_from_ISR(xTimer)                         esp_timer_manager_from_ISR(TIMER_MANAGER_STOP, xTimer)
+BaseType_t rs_esp_timer_start_from_ISR(TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_stop_from_ISR(TimerHandle_t xTimer);
 
-BaseType_t esp_timer_manager(const uint8_t option, TimerHandle_t xTimer, TickType_t xBlockTime);
-BaseType_t esp_timer_change_period_manager(TimerHandle_t xTimer, const uint32_t new_period_ms, TickType_t xBlockTime);
-BaseType_t IRAM esp_timer_manager_from_ISR(const uint8_t option, TimerHandle_t xTimer);
+BaseType_t rs_esp_timer_manager(const uint8_t option, TimerHandle_t xTimer, TickType_t xBlockTime);
+BaseType_t rs_esp_timer_change_period_manager(TimerHandle_t xTimer, const uint32_t new_period_ms, TickType_t xBlockTime);
+BaseType_t rs_esp_timer_manager_from_ISR(const uint8_t option, TimerHandle_t xTimer);
 
-TimerHandle_t esp_timer_create(const uint32_t period_ms, const bool auto_reload, void* pvTimerID, TimerCallbackFunction_t pxCallbackFunction);
+TimerHandle_t rs_esp_timer_create(const uint32_t period_ms, const UBaseType_t auto_reload, void* pvTimerID, TimerCallbackFunction_t pxCallbackFunction);
 
 #ifdef __cplusplus
 }

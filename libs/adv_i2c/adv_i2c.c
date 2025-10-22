@@ -26,8 +26,8 @@
 
 #include <esp8266.h>
 #include <espressif/esp_system.h>
-#include <FreeRTOS.h>
-#include <task.h>
+#include <semphr.h>
+#include <stdint.h>
 
 //#define I2C_DEBUG true
 
@@ -64,9 +64,10 @@ typedef struct i2c_bus_description
   uint8_t delay_80;
   uint8_t delay_160;
   uint8_t delay;
-  bool started;
-  bool flag;
-  bool force;
+  bool started;         // 1 bit
+    
+  SemaphoreHandle_t lock;
+    
   TickType_t clk_stretch;
 } i2c_bus_description_t;
 
@@ -93,12 +94,12 @@ static uint32_t freq_t_to_hz(i2c_freq_t freq)
     return 80000;
 }
 
-int i2c_init(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, i2c_freq_t freq)
+int adv_i2c_init(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, i2c_freq_t freq, bool scl_pin_pullup, bool sda_pin_pullup)
 {
-    return i2c_init_hz(bus, scl_pin, sda_pin, freq_t_to_hz(freq));
+    return adv_i2c_init_hz(bus, scl_pin, sda_pin, freq_t_to_hz(freq), scl_pin_pullup, sda_pin_pullup);
 }
 
-int i2c_init_hz(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, uint32_t freq)
+int adv_i2c_init_hz(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, uint32_t freq, bool scl_pin_pullup, bool sda_pin_pullup)
 {
     if (bus >= I2C_MAX_BUS) {
         debug("Invalid bus");
@@ -106,9 +107,9 @@ int i2c_init_hz(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, uint32_t freq)
     }
 
 #if I2C_USE_GPIO16 == 1
-    const int I2C_MAX_PIN = 16;
+    const unsigned int I2C_MAX_PIN = 16;
 #else
-    const int I2C_MAX_PIN = 15;
+    const unsigned int I2C_MAX_PIN = 15;
 #endif
 
     if (scl_pin > I2C_MAX_PIN || sda_pin > I2C_MAX_PIN)
@@ -119,7 +120,6 @@ int i2c_init_hz(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, uint32_t freq)
     }
 
     i2c_bus[bus].started = false;
-    i2c_bus[bus].flag = false;
 #if I2C_USE_GPIO16 == 1
     i2c_bus[bus].g_scl_pin = scl_pin;
     i2c_bus[bus].g_sda_pin = sda_pin;
@@ -130,8 +130,8 @@ int i2c_init_hz(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, uint32_t freq)
     i2c_bus[bus].clk_stretch = I2C_DEFAULT_CLK_STRETCH;
 
     // Just to prevent these pins floating too much if not connected.
-    gpio_set_pullup(scl_pin, 1, 1);
-    gpio_set_pullup(sda_pin, 1, 1);
+    gpio_set_pullup(scl_pin, scl_pin_pullup, scl_pin_pullup);
+    gpio_set_pullup(sda_pin, sda_pin_pullup, sda_pin_pullup);
 
     gpio_enable(scl_pin, GPIO_OUT_OPEN_DRAIN);
     gpio_enable(sda_pin, GPIO_OUT_OPEN_DRAIN);
@@ -145,6 +145,8 @@ int i2c_init_hz(uint8_t bus, uint8_t scl_pin, uint8_t sda_pin, uint32_t freq)
         debug("Frequency not supported");
         return -ENOTSUP;
     }
+    
+    i2c_bus[bus].lock = xSemaphoreCreateMutex();
 
     return 0;
 }
@@ -157,9 +159,9 @@ int i2c_set_frequency(uint8_t bus, i2c_freq_t freq)
 int i2c_set_frequency_hz(uint8_t bus, uint32_t freq)
 {
     if (freq == 0) return -EINVAL;
-
+    
     uint32_t tick_count = (1000000UL * DELAY_LOOPS_PER_US_160MHZ) / (2 * freq);
-
+    
     bool not_ok = false;
 
     int32_t delay_80 = tick_count / 2 - DELAY_OVERHEAD_80MHZ;
@@ -375,115 +377,101 @@ static bool i2c_read_bit(uint8_t bus)
 
 bool i2c_write(uint8_t bus, uint8_t byte)
 {
-    bool nack;
-    uint8_t bit;
-    for (bit = 0; bit < 8; bit++) {
+    for (unsigned int bit = 0; bit < 8; bit++) {
         i2c_write_bit(bus, (byte & 0x80) != 0);
         byte <<= 1;
     }
-    nack = i2c_read_bit(bus);
-    return !nack;
+    return !i2c_read_bit(bus);
 }
 
 uint8_t i2c_read(uint8_t bus, bool ack)
 {
     uint8_t byte = 0;
-    uint8_t bit;
-    for (bit = 0; bit < 8; bit++) {
+    for (unsigned int bit = 0; bit < 8; bit++) {
         byte = ((byte << 1)) | (i2c_read_bit(bus));
     }
     i2c_write_bit(bus, ack);
     return byte;
 }
 
-void i2c_force_bus(uint8_t bus, bool state)
+int private_adv_i2c_slave_write(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const size_t data_len, const uint8_t *buf, size_t len, TickType_t xTicksToWait)
 {
-    i2c_bus[bus].force = state;
-}
-
-static int i2c_bus_test(uint8_t bus)
-{
-    taskENTER_CRITICAL(); // To prevent task swaping after checking flag and before set it!
-    bool status = i2c_bus[bus].flag; // get current status
-    if (i2c_bus[bus].force) {
-        i2c_bus[bus].flag = true; // force bus on
-        taskEXIT_CRITICAL();
-        if (status)
-           i2c_stop(bus); //Bus was busy, stop it.
-    }
-    else {
-        if (status) {
-            taskEXIT_CRITICAL();
-            debug("busy");
-            taskYIELD(); // If bus busy, change task to try finish last com.
-            return -EBUSY;  // If bus busy, inform user
+    if (xSemaphoreTake(i2c_bus[bus].lock, xTicksToWait) == pdTRUE) {
+        i2c_start(bus);
+        if (!i2c_write(bus, slave_addr << 1))
+            goto error;
+        if (data != NULL) {
+            for (size_t i = 0; i < data_len; i++) {
+                if (!i2c_write(bus, data[i]))
+                    goto error;
+            }
         }
-        else {
-            i2c_bus[bus].flag = true; // Set Bus busy
-            taskEXIT_CRITICAL();
-        }
-    }
-    return 0;
-}
-
-int i2c_slave_write(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const uint16_t data_len, const uint8_t *buf, uint32_t len)
-{
-    if (i2c_bus_test(bus))
-        return -EBUSY;
-    i2c_start(bus);
-    if (!i2c_write(bus, slave_addr << 1))
-        goto error;
-    if (data != NULL) {
-        for (uint8_t i = 0; i < data_len; i++) {
-            if (!i2c_write(bus, data[i]))
+        while (len--) {
+            if (!i2c_write(bus, *buf++))
                 goto error;
         }
-    }
-    while (len--) {
-        if (!i2c_write(bus, *buf++))
+        if (!i2c_stop(bus))
             goto error;
+        
+        xSemaphoreGive(i2c_bus[bus].lock);
     }
-    if (!i2c_stop(bus))
-        goto error;
-    i2c_bus[bus].flag = false; // Bus free
+    
     return 0;
 
 error:
     debug("Bus %u Write Error", bus);
     i2c_stop(bus);
-    i2c_bus[bus].flag = false; // Bus free
+    xSemaphoreGive(i2c_bus[bus].lock);
     return -EIO;
 }
 
-int i2c_slave_read(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const uint16_t data_len, uint8_t *buf, uint32_t len)
+int private_adv_i2c_slave_read(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const size_t data_len, uint8_t *buf, size_t len, TickType_t xTicksToWait)
 {
-    if (i2c_bus_test(bus))
-        return -EBUSY;
-    if (data != NULL) {
-        i2c_start(bus);
-        if (!i2c_write(bus, slave_addr << 1))
-            goto error;
-        for (uint8_t i = 0; i < data_len; i++) {
-            if (!i2c_write(bus, data[i]))
+    if (xSemaphoreTake(i2c_bus[bus].lock, xTicksToWait) == pdTRUE) {
+        if (data != NULL) {
+            i2c_start(bus);
+            if (!i2c_write(bus, slave_addr << 1))
                 goto error;
+            for (unsigned int i = 0; i < data_len; i++) {
+                if (!i2c_write(bus, data[i]))
+                    goto error;
+            }
         }
+        i2c_start(bus);
+        if (!i2c_write(bus, slave_addr << 1 | 1)) // Slave address + read
+            goto error;
+        while (len) {
+            *buf = i2c_read(bus, len == 1);
+            buf++;
+            len--;
+        }
+        if (!i2c_stop(bus))
+            goto error;
+        
+        xSemaphoreGive(i2c_bus[bus].lock);
     }
-    i2c_start(bus);
-    if (!i2c_write(bus, slave_addr << 1 | 1)) // Slave address + read
-        goto error;
-    while(len) {
-        *buf = i2c_read(bus, len == 1);
-        buf++;
-        len--;
-    }
-    if (!i2c_stop(bus))
-        goto error;
-    i2c_bus[bus].flag = false; // Bus free
+    
     return 0;
 
 error:
     debug("Read Error");
     i2c_stop(bus);
-    i2c_bus[bus].flag = false; // Bus free
+    xSemaphoreGive(i2c_bus[bus].lock);
     return -EIO;
+}
+
+int adv_i2c_slave_read(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const size_t data_len, uint8_t *buf, size_t buf_len) {
+    return private_adv_i2c_slave_read(bus, slave_addr, data, data_len, buf, buf_len, ADV_I2C_SEMAPHORE_TIMEOUT);
+}
+
+int adv_i2c_slave_read_no_wait(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const size_t data_len, uint8_t *buf, size_t buf_len) {
+    return private_adv_i2c_slave_read(bus, slave_addr, data, data_len, buf, buf_len, 0);
+}
+
+int adv_i2c_slave_write(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const size_t data_len, const uint8_t *buf, size_t buf_len) {
+    return private_adv_i2c_slave_write(bus, slave_addr, data, data_len, buf, buf_len, ADV_I2C_SEMAPHORE_TIMEOUT);
+}
+
+int adv_i2c_slave_write_no_wait(uint8_t bus, uint8_t slave_addr, const uint8_t *data, const size_t data_len, const uint8_t *buf, size_t buf_len) {
+    return private_adv_i2c_slave_write(bus, slave_addr, data, data_len, buf, buf_len, 0);
 }

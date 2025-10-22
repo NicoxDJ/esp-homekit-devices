@@ -1,14 +1,28 @@
 /*
  * RavenSystem NTP
  *
- * Copyright 2021 José Antonio Jiménez Campos (@RavenSystem)
+ * Copyright 2021-2023 José Antonio Jiménez Campos (@RavenSystem)
  *
  */
 
 #include <string.h>
+
+#ifdef ESP_PLATFORM
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+
+#else
+
 #include <espressif/esp_common.h>
 #include <esp8266.h>
+#include <esplibs/libmain.h>
 #include <FreeRTOS.h>
+
+#endif
+
 #include <lwip/err.h>
 #include <lwip/sockets.h>
 #include <lwip/sys.h>
@@ -22,37 +36,45 @@
 
 typedef struct _raven_ntp_config {
     time_t time;
+#ifdef ESP_PLATFORM
+    uint64_t last_system_time;
+#else
     uint32_t last_system_time;
+#endif
 } raven_ntp_config_t;
 
 static raven_ntp_config_t* raven_ntp_config = NULL;
 
 static void raven_ntp_init() {
     if (!raven_ntp_config) {
-        raven_ntp_config = malloc(sizeof(raven_ntp_config_t));
-        memset(raven_ntp_config, 0, sizeof(*raven_ntp_config));
+        raven_ntp_config = calloc(1, sizeof(raven_ntp_config_t));
     }
 }
 
-time_t raven_ntp_get_time_t() {
+time_t raven_ntp_get_time() {
     raven_ntp_init();
     
-    const uint32_t now = sdk_system_get_time();
+#ifdef ESP_PLATFORM
+    const uint64_t now = esp_timer_get_time();
+    const uint64_t diff = (now - raven_ntp_config->last_system_time) / 1000000;
+#else
+    const uint32_t now = sdk_system_get_time_raw();
     const uint32_t diff = (now - raven_ntp_config->last_system_time) / 1000000;
-    
+
     if (diff > 3550) {
         raven_ntp_config->last_system_time = now;
         raven_ntp_config->time += diff;
         
         return raven_ntp_config->time;
     }
+#endif
     
     return raven_ntp_config->time + diff;
 }
 
 void raven_ntp_get_log_time(char* buffer, const size_t buffer_size) {
     struct tm* timeinfo;
-    time_t utc_time = raven_ntp_get_time_t();
+    time_t utc_time = raven_ntp_get_time();
     timeinfo = localtime(&utc_time);
     
     char month[4];
@@ -120,7 +142,7 @@ void raven_ntp_get_log_time(char* buffer, const size_t buffer_size) {
  -5: NTP DNS error
  */
 int raven_ntp_update(char* ntp_server) {
-    raven_ntp_get_time_t();
+    raven_ntp_get_time();
     
     int ntp_result = -5;
     
@@ -134,9 +156,8 @@ int raven_ntp_update(char* ntp_server) {
     if (getaddr_result == 0) {
         int s = socket(res->ai_family, res->ai_socktype, 0);
         if (s >= 0) {
-            uint8_t* ntp_payload = malloc(49);
+            uint8_t* ntp_payload = calloc(1, 49);
             if (ntp_payload) {
-                memset(ntp_payload, 0, 49);
                 ntp_payload[0] = 0x1B;
                 
                 const struct timeval sndtimeout = { 3, 0 };
@@ -155,7 +176,12 @@ int raven_ntp_update(char* ntp_server) {
                         uint32_t recv_time = 0;
                         memcpy(&recv_time, &ntp_payload[32], sizeof(recv_time));
                         
-                        raven_ntp_config->last_system_time = sdk_system_get_time();
+#ifdef ESP_PLATFORM
+                        raven_ntp_config->last_system_time = esp_timer_get_time();
+#else
+                        raven_ntp_config->last_system_time = sdk_system_get_time_raw();
+#endif
+                        
                         raven_ntp_config->time = (ntohl(recv_time) - NTP_TIME_DIFF_1900_1970);
                         
                         ntp_result = 0;
